@@ -1,0 +1,438 @@
+name: Crypto and Stocks Liquidity Radar
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: radar
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install
+        run: pip install -q yfinance
+
+      - name: Restore alert state
+        uses: actions/cache/restore@v4
+        with:
+          path: radar_state.json
+          key: radar-state-${{ github.run_id }}
+          restore-keys: radar-state-
+
+      - name: Run radar
+        env:
+          NTFY_TOPIC: YOUNES17
+        run: |
+          cat << 'PYEOF' > scanner.py
+          import json, math, os, sys, time
+          import urllib.error, urllib.parse, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+
+          NTFY_TOPIC = os.getenv("NTFY_TOPIC", "YOUNES17")
+          NTFY_SERVER = "https://ntfy.sh"
+          STATE_FILE = "radar_state.json"
+          RIYADH = timezone(timedelta(hours=3))
+
+          RUN_MINUTES = int(os.getenv("RUN_MINUTES", "50"))   # كم دقيقة يشتغل كل تشغيل (يفحص كل دقيقة)
+          INTERVAL = "1m"               # فريم الشموع
+          BAR_MIN = 1                   # طول الشمعة بالدقائق
+
+          # ===== إعدادات العملات الرقمية =====
+          LOOKBACK = 30                 # متوسط الحجم من آخر 30 دقيقة
+          VOLUME_MULTIPLIER = 3.0
+          MIN_PRICE_CHANGE = 0.5
+          MAX_PRICE_CHANGE = 8.0
+          MIN_TAKER_BUY_RATIO = 0.60
+          MAX_UPPER_WICK = 0.35
+          MIN_CANDLE_USDT = 15_000
+          MIN_24H_USDT = 1_000_000
+          MAX_STOP_PCT = 6.0
+          COOLDOWN_MIN = 30
+          CHECK_LAST_CANDLES = 2
+
+          # ===== إعدادات الانفجار بعد التجميع =====
+          BASE_LEN = 30                 # طول منطقة التجميع بالشموع (30 دقيقة)
+          BASE_MAX_WIDTH_CRYPTO = 3.0   # أقصى عرض للتجميع % في العملات
+          BASE_MAX_WIDTH_STOCK = 1.5    # أقصى عرض للتجميع % في الأسهم
+          BREAKOUT_VOL_MULT = 2.5       # حجم شمعة الكسر مقارنة بمتوسط التجميع
+          BREAKOUT_MIN_CHANGE = 0.3     # أقل صعود لشمعة الكسر %
+          BREAKOUT_MIN_BUY = 0.55       # أقل نسبة شراء عدواني (للعملات)
+          BREAKOUT_MIN_DOLLARS = 8_000  # أقل سيولة بشمعة الكسر (عملات)
+
+          # ===== إعدادات الأسهم الأمريكية =====
+          STOCK_VOLUME_MULTIPLIER = 3.0
+          STOCK_MIN_CHANGE = 0.4
+          STOCK_MAX_CHANGE = 8.0
+          STOCK_MIN_BAR_DOLLARS = 100_000
+          STOCK_MIN_PRICE = 1.0
+          STOCK_SCREENS = ["most_actives", "day_gainers", "small_cap_gainers", "aggressive_small_caps"]
+          STOCK_BASE_LIST = [
+              "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD", "AVGO", "NFLX",
+              "PLTR", "SMCI", "COIN", "MSTR", "MARA", "RIOT", "CLSK", "HOOD", "SOFI", "UPST",
+              "AFRM", "SHOP", "UBER", "ABNB", "SNOW", "CRWD", "PANW", "NET", "DDOG", "MDB",
+              "ARM", "MU", "INTC", "QCOM", "TSM", "ASML", "MRVL", "ON", "LRCX", "AMAT",
+              "IONQ", "RGTI", "QBTS", "QUBT", "SOUN", "BBAI", "AI", "PATH", "RKLB", "ASTS",
+              "LUNR", "ACHR", "JOBY", "OKLO", "SMR", "NNE", "CEG", "VST", "TLN", "CCJ",
+              "NIO", "XPEV", "LI", "RIVN", "LCID", "BABA", "PDD", "JD", "BIDU", "GME",
+              "AMC", "DJT", "CVNA", "APP", "RDDT", "DKNG", "ROKU", "SNAP", "PINS", "SPOT",
+              "LLY", "NVO", "MRNA", "HIMS", "TEM", "RXRX", "BA", "DAL", "CCL", "F",
+              "GM", "XOM", "OXY", "JPM", "BAC", "WFC", "C", "PYPL", "SQ", "V",
+              "MA", "WMT", "COST", "TGT", "NKE", "DIS", "SPY", "QQQ", "IWM", "TQQQ",
+              "SOXL", "TNA", "NVDL", "TSLL", "MSTU", "CONL", "BITX", "IBIT", "ETHA", "SNDK",
+          ]
+
+          BINANCE = ["https://data-api.binance.vision", "https://api.binance.com", "https://api1.binance.com"]
+          EXCLUDED_BASES = {"USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD", "USDE", "EUR", "AEUR",
+                            "EURI", "PAXG", "WBTC", "WBETH", "BFUSD", "XUSD", "USD1"}
+          EXCLUDED_SUFFIXES = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT")
+
+
+          def log(msg):
+              print(f"[{datetime.now(RIYADH).strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+          def http_get(path, params=None):
+              query = ("?" + urllib.parse.urlencode(params)) if params else ""
+              last_err = None
+              for base in BINANCE:
+                  try:
+                      req = urllib.request.Request(base + path + query, headers={"User-Agent": "radar/2.0"})
+                      with urllib.request.urlopen(req, timeout=15) as r:
+                          return json.loads(r.read().decode())
+                  except urllib.error.HTTPError as e:
+                      if e.code in (418, 429):
+                          time.sleep(int(e.headers.get("Retry-After", "30")))
+                      last_err = e
+                  except Exception as e:
+                      last_err = e
+              raise RuntimeError(f"Binance error: {last_err}")
+
+
+          def send_ntfy(title, message, click=None, priority=4):
+              payload = {"topic": NTFY_TOPIC, "title": title, "message": message,
+                         "priority": priority, "tags": ["rotating_light"]}
+              if click:
+                  payload["click"] = click
+              req = urllib.request.Request(NTFY_SERVER, data=json.dumps(payload).encode("utf-8"),
+                                           headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      log(f"ntfy {r.status}: {title}")
+              except Exception as e:
+                  log(f"ntfy error: {e}")
+
+
+          def fp(p):
+              if p >= 1:
+                  return f"{p:,.4f}".rstrip("0").rstrip(".")
+              return f"{p:.{min(12, -int(math.floor(math.log10(p))) + 3)}f}"
+
+
+          def fu(v):
+              return f"{v / 1e6:.2f}M$" if v >= 1e6 else f"{v / 1e3:.0f}K$"
+
+
+          def levels(entry, low):
+              stop = low * 0.998
+              if (entry - stop) / entry * 100 > MAX_STOP_PCT:
+                  stop = entry * (1 - MAX_STOP_PCT / 100)
+              if (entry - stop) / entry * 100 < 0.8:
+                  stop = entry * 0.992
+              risk = entry - stop
+              return stop, [entry + risk * r for r in (1, 2, 3)]
+
+
+          def build_message(kind, name, s, extra_lines, url):
+              e, t = s["entry"], s["targets"]
+              pct = lambda x: (x / e - 1) * 100
+              stop_pct = (e - s["stop"]) / e * 100
+              lines = [f"💰 السعر: {fp(s['price'])}",
+                       f"📊 الحجم: {s['vol_mult']:.1f}× المتوسط ({fu(s['dollars'])} في دقيقة)"]
+              lines += extra_lines
+              lines.append(f"📈 الشمعة: +{s['change']:.2f}%")
+              if s.get("type") == "breakout":
+                  lines.append(f"📦 تجميع {BASE_LEN} دقيقة بعرض {s['width']:.1f}% ({fp(s['base_lo'])} – {fp(s['base_hi'])}) وانكسر")
+              elif s["breakout"]:
+                  lines.append(f"✅ اختراق قمة آخر {LOOKBACK} دقيقة")
+              lines += ["",
+                        f"🎯 الدخول: {fp(e)} – {fp(e * 1.005)}",
+                        f"🛑 الوقف: {fp(s['stop'])} (-{stop_pct:.1f}%)",
+                        f"🥇 هدف 1: {fp(t[0])} (+{pct(t[0]):.1f}%)",
+                        f"🥈 هدف 2: {fp(t[1])} (+{pct(t[1]):.1f}%)",
+                        f"🥉 هدف 3: {fp(t[2])} (+{pct(t[2]):.1f}%)",
+                        "",
+                        "إشارة آلية — مو نصيحة مالية"]
+              head = "💥 انفجار بعد تجميع" if s.get("type") == "breakout" else "🚨 دخول سيولة"
+              title = f"{head} {kind} {name} {'⭐' * s['score']}"
+              send_ntfy(title, "\n".join(lines), click=url, priority=5 if s["score"] >= 4 else 4)
+
+
+          # ======================= انفجار بعد تجميع =======================
+
+          def breakout_detect(bars, max_width, min_dollars):
+              """bars: قائمة شموع مقفلة [(o,h,l,c,dollars,buy_ratio or None)] — الإشارة على آخر شمعة"""
+              if len(bars) < BASE_LEN + 1:
+                  return None
+              o, h, l, c, d, buy = bars[-1]
+              base = bars[-1 - BASE_LEN:-1]
+              base_hi = max(b[1] for b in base)
+              base_lo = min(b[2] for b in base)
+              if base_lo <= 0 or o <= 0:
+                  return None
+              width = (base_hi - base_lo) / base_lo * 100
+              avg_d = sum(b[4] for b in base) / len(base)
+              if width > max_width or avg_d <= 0 or d < min_dollars:
+                  return None
+              vol_mult = d / avg_d
+              change = (c - o) / o * 100
+              upper_wick = (h - c) / (h - l) if h > l else 0
+              if c <= base_hi or c <= o or change < BREAKOUT_MIN_CHANGE or change > MAX_PRICE_CHANGE:
+                  return None
+              if vol_mult < BREAKOUT_VOL_MULT or upper_wick > 0.4:
+                  return None
+              if buy is not None and buy < BREAKOUT_MIN_BUY:
+                  return None
+              stop = base_lo * 0.998
+              if (c - stop) / c * 100 > MAX_STOP_PCT:
+                  stop = min(l * 0.998, c * (1 - MAX_STOP_PCT / 100))
+              if (c - stop) / c * 100 < 0.8:
+                  stop = c * 0.992
+              risk = c - stop
+              score = min(5, 2 + (vol_mult >= 4) + (width <= max_width / 2) + (buy is not None and buy >= 0.65 or buy is None and vol_mult >= 6))
+              return {"type": "breakout", "price": c, "change": change, "vol_mult": vol_mult, "dollars": d,
+                      "breakout": True, "width": width, "base_hi": base_hi, "base_lo": base_lo,
+                      "buy_ratio": buy, "score": score, "entry": c, "stop": stop,
+                      "targets": [c + risk * r for r in (1, 2, 3)]}
+
+
+          # ======================= العملات الرقمية =======================
+
+          def crypto_detect(kl):
+              if len(kl) < LOOKBACK + 2:
+                  return None
+              closed = kl[:-1]
+              bars = [(float(k[1]), float(k[2]), float(k[3]), float(k[4]), float(k[7]),
+                       (float(k[10]) / float(k[7])) if float(k[7]) else 0) for k in closed]
+              b = breakout_detect(bars, BASE_MAX_WIDTH_CRYPTO, BREAKOUT_MIN_DOLLARS)
+              if b:
+                  b["bar"] = int(closed[-1][0])
+                  return b
+              sig, prev = kl[-2], kl[-2 - LOOKBACK:-2]
+              o, h, l, c = (float(sig[i]) for i in (1, 2, 3, 4))
+              qv, taker_q, trades = float(sig[7]), float(sig[10]), int(sig[8])
+              avg_qv = sum(float(k[7]) for k in prev) / len(prev)
+              if avg_qv <= 0 or o <= 0 or qv < MIN_CANDLE_USDT:
+                  return None
+              vol_mult = qv / avg_qv
+              change = (c - o) / o * 100
+              buy_ratio = taker_q / qv
+              upper_wick = (h - c) / (h - l) if h > l else 0
+              if vol_mult < VOLUME_MULTIPLIER or buy_ratio < MIN_TAKER_BUY_RATIO:
+                  return None
+              if not (MIN_PRICE_CHANGE <= change <= MAX_PRICE_CHANGE) or upper_wick > MAX_UPPER_WICK:
+                  return None
+              breakout = c > max(float(k[2]) for k in prev)
+              avg_trades = sum(int(k[8]) for k in prev) / len(prev)
+              trades_mult = trades / avg_trades if avg_trades else 0
+              score = min(5, 1 + (vol_mult >= 5) + (buy_ratio >= 0.70) + breakout + (trades_mult >= 3))
+              stop, targets = levels(c, l)
+              return {"price": c, "change": change, "vol_mult": vol_mult, "dollars": qv,
+                      "buy_ratio": buy_ratio, "trades_mult": trades_mult, "breakout": breakout,
+                      "score": score, "entry": c, "stop": stop, "targets": targets, "bar": int(sig[0])}
+
+
+          def scan_crypto(state):
+              info = http_get("/api/v3/exchangeInfo", {"permissions": "SPOT"})
+              valid = {s["symbol"] for s in info.get("symbols", [])
+                       if s.get("status") == "TRADING" and s.get("quoteAsset") == "USDT"
+                       and s.get("baseAsset") not in EXCLUDED_BASES
+                       and not s["symbol"].endswith(EXCLUDED_SUFFIXES)}
+              universe = [t["symbol"] for t in http_get("/api/v3/ticker/24hr")
+                          if t["symbol"] in valid and float(t["quoteVolume"]) >= MIN_24H_USDT]
+
+              def fetch(sym):
+                  try:
+                      return sym, http_get("/api/v3/klines", {"symbol": sym, "interval": INTERVAL,
+                                                              "limit": max(LOOKBACK, BASE_LEN) + 2 + CHECK_LAST_CANDLES})
+                  except Exception:
+                      return sym, None
+
+              found = 0
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  for sym, kl in pool.map(fetch, universe):
+                      if not kl:
+                          continue
+                      s = None
+                      for back in range(CHECK_LAST_CANDLES):
+                          s = crypto_detect(kl[:len(kl) - back] if back else kl)
+                          if s:
+                              break
+                      key = "C:" + sym
+                      if not s or not fresh(state, key, s["bar"]):
+                          continue
+                      base = sym[:-4]
+                      build_message("عملة", f"{base}/USDT", s,
+                                    [f"🟢 شراء عدواني: {s['buy_ratio'] * 100:.0f}%"] + ([f"🔢 الصفقات: {s['trades_mult']:.1f}× المعتاد"] if "trades_mult" in s else []),
+                                    f"https://www.binance.com/en/trade/{base}_USDT?type=spot")
+                      found += 1
+              log(f"crypto: {len(universe)} coins, {found} alerts")
+
+
+          # ======================= الأسهم الأمريكية =======================
+
+          _universe_cache = {}
+
+
+          def stock_universe(yf):
+              if _universe_cache.get("t", 0) > time.time() - 900:
+                  return _universe_cache["syms"]
+              syms = set(STOCK_BASE_LIST)
+              for scr in STOCK_SCREENS:
+                  try:
+                      res = yf.screen(scr, count=100)
+                      for q in res.get("quotes", []):
+                          sym = q.get("symbol", "")
+                          if sym and "." not in sym and "^" not in sym:
+                              syms.add(sym)
+                  except Exception as e:
+                      log(f"screen {scr} failed: {e}")
+              _universe_cache.update(t=time.time(), syms=sorted(syms))
+              return _universe_cache["syms"]
+
+
+          def stock_detect(df, now_utc):
+              df = df.dropna()
+              if len(df) < max(LOOKBACK, BASE_LEN) + 3:
+                  return None
+              closed = df[df.index + timedelta(minutes=BAR_MIN) <= now_utc]
+              for back in range(CHECK_LAST_CANDLES):
+                  if len(closed) < max(LOOKBACK, BASE_LEN) + 2 + back:
+                      return None
+                  sub = closed.iloc[:len(closed) - back]
+                  ts = sub.index[-1]
+                  if now_utc - (ts + timedelta(minutes=BAR_MIN)) > timedelta(minutes=5):
+                      return None  # السوق مسكر أو البيانات قديمة
+                  et = ts.tz_convert("America/New_York")
+                  if et.hour == 9 and et.minute < 35:
+                      continue  # أول 5 دقايق من الافتتاح حجمها دايم عالي
+                  tail = sub.iloc[-1 - BASE_LEN:]
+                  bars = [(float(r.Open), float(r.High), float(r.Low), float(r.Close),
+                           float(r.Volume) * float(r.Close), None) for r in tail.itertuples()]
+                  b = breakout_detect(bars, BASE_MAX_WIDTH_STOCK, STOCK_MIN_BAR_DOLLARS)
+                  if b and b["price"] >= STOCK_MIN_PRICE:
+                      b["bar"] = int(ts.timestamp() * 1000)
+                      return b
+                  sig, prev = sub.iloc[-1], sub.iloc[-1 - LOOKBACK:-1]
+                  o, h, l, c, v = (float(sig[k]) for k in ("Open", "High", "Low", "Close", "Volume"))
+                  if c < STOCK_MIN_PRICE or o <= 0:
+                      continue
+                  avg_v = float(prev["Volume"].mean())
+                  dollars = v * c
+                  if avg_v <= 0 or dollars < STOCK_MIN_BAR_DOLLARS:
+                      continue
+                  vol_mult = v / avg_v
+                  change = (c - o) / o * 100
+                  upper_wick = (h - c) / (h - l) if h > l else 0
+                  if vol_mult < STOCK_VOLUME_MULTIPLIER or upper_wick > MAX_UPPER_WICK:
+                      continue
+                  if not (STOCK_MIN_CHANGE <= change <= STOCK_MAX_CHANGE):
+                      continue
+                  breakout = c > float(prev["High"].max())
+                  score = min(5, 1 + (vol_mult >= 5) + breakout + (change >= 2) + (dollars >= 2_000_000))
+                  stop, targets = levels(c, l)
+                  return {"price": c, "change": change, "vol_mult": vol_mult, "dollars": dollars,
+                          "breakout": breakout, "score": score, "entry": c, "stop": stop,
+                          "targets": targets, "bar": int(ts.timestamp() * 1000)}
+              return None
+
+
+          def scan_stocks(state):
+              import yfinance as yf
+              now_utc = datetime.now(timezone.utc)
+              et = now_utc.astimezone(ZoneInfo("America/New_York"))
+              if et.weekday() >= 5:
+                  log("stocks: weekend, skipped")
+                  return
+              if not (9 <= et.hour <= 17):
+                  log("stocks: market closed, skipped")
+                  return
+              tickers = stock_universe(yf)
+              data = yf.download(tickers, period="2d", interval=INTERVAL, group_by="ticker",
+                                 threads=True, progress=False, auto_adjust=False, prepost=False)
+              if data is None or data.empty:
+                  log("stocks: no data")
+                  return
+              found = 0
+              for sym in tickers:
+                  try:
+                      df = data[sym]
+                  except Exception:
+                      continue
+                  s = stock_detect(df, now_utc)
+                  key = "S:" + sym
+                  if not s or not fresh(state, key, s["bar"]):
+                      continue
+                  build_message("سهم", sym, s, [],
+                                f"https://www.tradingview.com/chart/?symbol={sym}")
+                  found += 1
+              log(f"stocks: {len(tickers)} tickers, {found} alerts")
+
+
+          # ======================= التشغيل =======================
+
+          def fresh(state, key, bar):
+              last = state.get(key)
+              if last and (time.time() - last["at"] < COOLDOWN_MIN * 60 or last["bar"] == bar):
+                  return False
+              state[key] = {"at": time.time(), "bar": bar}
+              return True
+
+
+          def main():
+              try:
+                  with open(STATE_FILE, encoding="utf-8") as f:
+                      state = {k: v for k, v in json.load(f).items() if v.get("at", 0) > time.time() - 86400}
+              except Exception:
+                  state = {}
+              if "--test" in sys.argv:
+                  send_ntfy("✅ رادار السيولة", "متصل وشغال — عملات رقمية + أسهم أمريكية", priority=3)
+              end_at = time.time() + RUN_MINUTES * 60
+              while True:
+                  t0 = time.time()
+                  for name, fn in (("crypto", scan_crypto), ("stocks", scan_stocks)):
+                      try:
+                          fn(state)
+                      except Exception as e:
+                          log(f"{name} error: {e}")
+                  with open(STATE_FILE, "w", encoding="utf-8") as f:
+                      json.dump(state, f)
+                  if time.time() > end_at - 60:
+                      break
+                  # انتظر لين تقفل الشمعة الجاية (+3 ثواني)
+                  time.sleep(max(5, 60 - (time.time() % 60) + 3))
+              log("run finished")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python scanner.py
+
+      - name: Save alert state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: radar_state.json
+          key: radar-state-${{ github.run_id }}
