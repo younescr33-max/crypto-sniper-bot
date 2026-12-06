@@ -1,0 +1,478 @@
+name: US Stocks Explosion Radar
+
+on:
+  schedule:
+    # من 4 الفجر إلى 8 الليل بتوقيت نيويورك (12 الظهر إلى 4 الفجر بتوقيت الرياض)، الاثنين إلى الجمعة
+    - cron: '*/5 8-23 * * 1-5'
+    - cron: '*/5 0-1 * * 2-6'
+  workflow_dispatch:
+
+concurrency:
+  group: radar
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install
+        run: pip install -q yfinance
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: radar_state.json
+          key: radar-state-${{ github.run_id }}
+          restore-keys: radar-state-
+
+      - name: Run radar
+        run: |
+          cat << 'PYEOF' > scanner.py
+          import json, os, sys, time
+          import urllib.parse, urllib.request
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+
+          # ╔══════════════════════════════════════════════════════════════╗
+          # ║                الإعدادات — غيّر هنا بس                       ║
+          # ╚══════════════════════════════════════════════════════════════╝
+          NTFY_TOPIC = os.getenv("NTFY_TOPIC", "YOUNES17")   # اسم قناتك في تطبيق ntfy
+
+          MAX_START_PRICE = 10.0     # قمة التجميع (قبل الانفجار) لازم تكون كذا أو أقل
+          MIN_PRICE = 0.5            # أقل سعر
+
+          # 📦 التجميع (على فريم 15 دقيقة)
+          BASE_BARS = 8              # عدد شموع التجميع (8 × 15د = ساعتين)
+          BASE_MAX_WIDTH = 15.0      # أقصى عرض للتجميع %
+          MAX_RUN_BEFORE = 30.0      # ما نبي أسهم في القمة: التجميع لازم يكون قريب من أقل سعر آخر يومين بكذا % أو أقل
+
+          # 🟡 انتبه: شمعة صغيرة خضراء بحجم أعلى من المعتاد عند قمة التجميع
+          WATCH_VOL_MULT = 2.0       # حجمها مقارنة بمتوسط شموع التجميع
+          WATCH_NEAR_TOP = 3.0       # قريبة من قمة التجميع بكذا % أو أقل
+
+          # 🚀 دخول: بداية الشمعة الكبيرة (ما ننتظر قفلتها)
+          ENTRY_MIN_CHANGE = 5.0     # أقل صعود من افتتاح الشمعة %
+          ENTRY_VOL_MULT = 2.0       # حجمها لين الحين مقارنة بمتوسط شمعة التجميع الكاملة
+          ENTRY_MIN_DOLLARS = 100_000  # أقل سيولة بالدولار في الشمعة لين الحين
+
+          # الوقف والأهداف
+          STOP_BELOW_BASE = 1.0      # الوقف تحت قاع التجميع بكذا %
+          HISTORY_PERIOD = "1y"      # الأهداف = قمم السهم التاريخية خلال هالفترة
+          TARGET_MIN_GAP = 3.0       # أقل فرق بين هدف والثاني %
+          TARGET_MULTS = (1, 2, 3)   # إذا ما لقى قمم كفاية: يكمّل بمسافة الوقف × هالأرقام
+
+          MAX_ENTRY_PER_DAY = 2      # أقصى تنبيهات دخول لنفس السهم في اليوم
+          WATCH_COOLDOWN_MIN = 60    # ما نكرر "انتبه" لنفس السهم قبل كذا دقيقة
+
+          SCAN_EVERY_SEC = 30        # كل كم ثانية يفحص الأسهم النشطة
+          RUN_MINUTES = 50           # مدة كل تشغيل في GitHub
+
+          # 🔭 المسح الواسع (عشان ما يفوتك سهم يتحرك بدون خبر)
+          BROAD_EVERY_SEC = 150
+          BROAD_MAX_STOCKS = 1500
+          BROAD_MIN_AVG_VOL = 200_000
+          BROAD_VOL_MULT = 4.0
+          BROAD_MIN_CHANGE = 2.0
+          HOT_MINUTES = 90
+
+          SCREENS = ["day_gainers", "small_cap_gainers", "most_actives", "aggressive_small_caps"]
+          BASE_LIST = ["STAK", "RETO", "WQEY", "QUCY", "SOUN", "BBAI", "RGTI", "QBTS", "QUBT", "ACHR",
+                       "PLUG", "BTBT", "CIFR", "WULF", "OPEN", "TLRY", "SNDL", "NIO", "LCID", "DJT"]
+          # ════════════════════════════════════════════════════════════════
+
+          STATE_FILE = "radar_state.json"
+          RIYADH = ZoneInfo("Asia/Riyadh")
+          NY = ZoneInfo("America/New_York")
+
+
+          def log(msg):
+              print(f"[{datetime.now(RIYADH).strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+          def send(title, message, click=None, priority=4, tags=None):
+              payload = {"topic": NTFY_TOPIC, "title": title, "message": message,
+                         "priority": priority, "tags": tags or ["rotating_light"]}
+              if click:
+                  payload["click"] = click
+              req = urllib.request.Request("https://ntfy.sh", data=json.dumps(payload).encode("utf-8"),
+                                           headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as r:
+                      log(f"ntfy {r.status}: {title}")
+              except Exception as e:
+                  log(f"ntfy error: {e}")
+
+
+          def fp(p):
+              return f"{p:,.2f}" if p >= 1 else f"{p:.4f}"
+
+
+          def chart(sym):
+              return f"https://www.tradingview.com/chart/?symbol={sym}&interval=15"
+
+
+          def session(now):
+              et = now.astimezone(NY)
+              if et.weekday() >= 5:
+                  return None
+              m = et.hour * 60 + et.minute
+              if 4 * 60 <= m < 9 * 60 + 30:
+                  return "بري ماركت"
+              if 9 * 60 + 30 <= m < 16 * 60:
+                  return "السوق"
+              if 16 * 60 <= m < 20 * 60:
+                  return "بعد الإغلاق"
+              return None
+
+
+          # ═══════════════════════ قائمة الأسهم ═══════════════════════
+
+          _cache = {}
+
+
+          def universe(yf):
+              if _cache.get("uni_t", 0) > time.time() - 600:
+                  return _cache["uni"]
+              syms = set(BASE_LIST)
+              for scr in SCREENS:
+                  try:
+                      for q in yf.screen(scr, count=100).get("quotes", []):
+                          sym = q.get("symbol", "")
+                          price = q.get("regularMarketPrice") or 0
+                          if sym and sym.isalpha() and MIN_PRICE <= price <= MAX_START_PRICE * 1.5:
+                              syms.add(sym)
+                  except Exception as e:
+                      log(f"screen {scr} failed: {e}")
+              _cache.update(uni_t=time.time(), uni=sorted(syms))
+              return _cache["uni"]
+
+
+          def broad_list(yf):
+              if _cache.get("broad_t", 0) > time.time() - 6 * 3600 and _cache.get("broad"):
+                  return _cache["broad"]
+              syms = []
+              try:
+                  from yfinance import EquityQuery as Q
+                  q = Q("and", [Q("eq", ["region", "us"]),
+                                Q("btwn", ["intradayprice", MIN_PRICE, MAX_START_PRICE * 1.2]),
+                                Q("gt", ["avgdailyvol3m", BROAD_MIN_AVG_VOL])])
+                  for offset in range(0, BROAD_MAX_STOCKS, 250):
+                      res = yf.screen(q, offset=offset, size=250, sortField="avgdailyvol3m", sortAsc=False)
+                      quotes = res.get("quotes", [])
+                      syms += [x["symbol"] for x in quotes if x.get("symbol", "").isalpha()]
+                      if len(quotes) < 250:
+                          break
+              except Exception as e:
+                  log(f"broad list failed: {e}")
+              if syms:
+                  _cache.update(broad_t=time.time(), broad=sorted(set(syms)))
+                  log(f"broad list: {len(_cache['broad'])} stocks")
+              return _cache.get("broad", [])
+
+
+          def broad_scan(yf, state):
+              """مسح واسع على شموع 5 دقايق: أي سهم بدأ حجمه ينفجر ينتقل للمراقبة السريعة"""
+              if _cache.get("broad_scan_t", 0) > time.time() - BROAD_EVERY_SEC:
+                  return
+              _cache["broad_scan_t"] = time.time()
+              syms = broad_list(yf)
+              added = 0
+              for i in range(0, len(syms), 300):
+                  chunk = syms[i:i + 300]
+                  try:
+                      d = yf.download(chunk, period="1d", interval="5m", group_by="ticker",
+                                      threads=True, progress=False, auto_adjust=False, prepost=True)
+                  except Exception as e:
+                      log(f"broad chunk failed: {e}")
+                      continue
+                  for sym in chunk:
+                      try:
+                          df = d[sym].dropna()
+                      except Exception:
+                          continue
+                      if len(df) < 4:
+                          continue
+                      last = df.iloc[-1]
+                      o, c, v = float(last["Open"]), float(last["Close"]), float(last["Volume"])
+                      avg = float(df["Volume"].iloc[:-1].mean())
+                      if o > 0 and avg > 0 and v >= BROAD_VOL_MULT * avg and (c - o) / o * 100 >= BROAD_MIN_CHANGE \
+                              and v * c >= 50_000:
+                          added += sym not in state["hot"]
+                          state["hot"][sym] = time.time()
+              for sym, t in list(state["hot"].items()):
+                  if time.time() - t > HOT_MINUTES * 60:
+                      del state["hot"][sym]
+              if syms:
+                  log(f"broad scan: {len(syms)} stocks, {added} new hot, {len(state['hot'])} hot")
+
+
+          def to_arabic(text):
+              """يترجم عنوان الخبر للعربي (ترجمة آلية مجانية). إذا فشلت يرجع الإنجليزي."""
+              key = f"tr_{text}"
+              if key in _cache:
+                  return _cache[key]
+              out = None
+              try:
+                  url = ("https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ar&dt=t&q="
+                         + urllib.parse.quote(text))
+                  with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}),
+                                              timeout=8) as r:
+                      data = json.loads(r.read().decode("utf-8"))
+                  out = "".join(part[0] for part in data[0] if part and part[0])
+              except Exception:
+                  try:
+                      url = ("https://api.mymemory.translated.net/get?langpair=en|ar&q=" + urllib.parse.quote(text[:450]))
+                      with urllib.request.urlopen(url, timeout=8) as r:
+                          out = json.loads(r.read().decode("utf-8"))["responseData"]["translatedText"]
+                  except Exception as e:
+                      log(f"translate failed: {e}")
+              out = out.strip() if out else text
+              _cache[key] = out
+              return out
+
+
+          def latest_news(yf, sym):
+              """آخر خبر خلال 24 ساعة: (العنوان، كم دقيقة مضت) أو None"""
+              try:
+                  best = None
+                  for it in yf.Ticker(sym).news or []:
+                      c = it.get("content", it)
+                      title = c.get("title") or it.get("title")
+                      ts = None
+                      if c.get("pubDate"):
+                          ts = datetime.fromisoformat(c["pubDate"].replace("Z", "+00:00")).timestamp()
+                      elif it.get("providerPublishTime"):
+                          ts = float(it["providerPublishTime"])
+                      if title and ts and (best is None or ts > best[1]):
+                          best = (title, ts)
+                  if best and time.time() - best[1] <= 24 * 3600:
+                      return to_arabic(best[0]), (time.time() - best[1]) / 60
+              except Exception as e:
+                  log(f"news {sym} failed: {e}")
+              return None
+
+
+          # ═══════════════════════ الأهداف التاريخية ═══════════════════════
+
+          def history_targets(yf, sym, entry, stop):
+              """أقرب 3 قمم تاريخية فوق سعر الدخول (من الشموع اليومية)"""
+              levels = []
+              try:
+                  d = yf.Ticker(sym).history(period=HISTORY_PERIOD, interval="1d", auto_adjust=False)
+                  highs = d["High"].dropna().values
+                  n = len(highs)
+                  for i in range(n):
+                      lo, hi = max(0, i - 3), min(n, i + 4)
+                      if highs[i] == highs[lo:hi].max() and highs[i] > entry * (1 + TARGET_MIN_GAP / 100):
+                          levels.append(float(highs[i]))
+              except Exception as e:
+                  log(f"history {sym} failed: {e}")
+              picked = []
+              for lv in sorted(set(levels)):
+                  base = picked[-1] if picked else entry
+                  if lv >= base * (1 + TARGET_MIN_GAP / 100):
+                      picked.append(lv)
+                  if len(picked) == 3:
+                      break
+              kinds = ["قمة سابقة"] * len(picked)
+              risk = entry - stop
+              for m in TARGET_MULTS:
+                  if len(picked) >= 3:
+                      break
+                  cand = entry + risk * m
+                  if not picked or cand > picked[-1] * (1 + TARGET_MIN_GAP / 100):
+                      picked.append(cand)
+                      kinds.append("حسب الوقف")
+              while len(picked) < 3:
+                  picked.append(picked[-1] * 1.1)
+                  kinds.append("حسب الوقف")
+              return picked[:3], kinds[:3]
+
+
+          # ═══════════════════════ الإشارة (فريم 15 دقيقة) ═══════════════════════
+
+          def to_15m(df1):
+              """يحول شموع الدقيقة لشموع 15 دقيقة (آخر شمعة = المفتوحة الحين)"""
+              return df1.resample("15min", label="left", closed="left").agg(
+                  {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+
+
+          def analyze(df1, now):
+              """يرجّع ("entry"|"watch", تفاصيل) أو None"""
+              df1 = df1.dropna()
+              if len(df1) < 30 or now - df1.index[-1].to_pydatetime() > timedelta(minutes=5):
+                  return None
+              bars = to_15m(df1)
+              if len(bars) < BASE_BARS + 2:
+                  return None
+              live = bars.iloc[-1]                 # الشمعة المفتوحة الحين
+              base = bars.iloc[-1 - BASE_BARS:-1]  # شموع التجميع اللي قبلها
+              b_hi, b_lo = float(base["High"].max()), float(base["Low"].min())
+              if b_lo <= 0:
+                  return None
+              width = (b_hi - b_lo) / b_lo * 100
+              if width > BASE_MAX_WIDTH or b_hi > MAX_START_PRICE:
+                  return None
+              # السهم لازم يكون لسه في القاع، مو طاير ويتجمع فوق
+              low_2d = float(df1["Low"].min())
+              if (b_lo / low_2d - 1) * 100 > MAX_RUN_BEFORE:
+                  return None
+              b_vol = float(base["Volume"].mean())
+              if b_vol <= 0:
+                  return None
+              o, h, l, c, v = (float(live[k]) for k in ("Open", "High", "Low", "Close", "Volume"))
+              if c < MIN_PRICE or o <= 0 or c <= o:
+                  return None
+              change = (c - o) / o * 100
+              vol_mult = v / b_vol
+              info = {"price": c, "open": o, "change": change, "vol_mult": vol_mult, "base_hi": b_hi,
+                      "base_lo": b_lo, "width": width, "bar": int(bars.index[-1].timestamp())}
+
+              # 🚀 بداية الشمعة الكبيرة
+              if c > b_hi and change >= ENTRY_MIN_CHANGE and vol_mult >= ENTRY_VOL_MULT and v * c >= ENTRY_MIN_DOLLARS:
+                  stop = b_lo * (1 - STOP_BELOW_BASE / 100)
+                  risk = c - stop
+                  info.update(stop=stop, targets=[c + risk * m for m in TARGET_MULTS])
+                  return "entry", info
+
+              # 🟡 شمعة صغيرة خضراء بحجم أعلى عند قمة التجميع
+              # (الشمعة لسه مفتوحة، فنقارن سرعة الحجم: حجمها لين الحين مقابل المتوقع لنفس المدة)
+              elapsed = (df1.index[-1] - bars.index[-1]).total_seconds() / 60 + 1
+              pace = v / (b_vol * min(elapsed, 15) / 15)
+              if (elapsed >= 2 and pace >= WATCH_VOL_MULT and c >= b_hi * (1 - WATCH_NEAR_TOP / 100)
+                      and change < ENTRY_MIN_CHANGE):
+                  info["vol_mult"] = pace
+                  return "watch", info
+              return None
+
+
+          def alert_watch(sym, s, news):
+              lines = [
+                  f"📦 تجميع ساعتين بين {fp(s['base_lo'])} و {fp(s['base_hi'])}",
+                  f"🟢 شمعة خضراء بحجم {s['vol_mult']:.1f}× المعتاد عند قمة التجميع",
+                  f"💰 السعر: {fp(s['price'])}",
+                  f"📰 خبر: {news[0][:150]}" if news else "📰 بدون خبر",
+                  "",
+                  "👀 مو دخول — افتح الشارت وكن جاهز",
+              ]
+              send(f"🟡 انتبه — {sym}", "\n".join(lines), click=chart(sym), priority=3, tags=["eyes"])
+
+
+          def alert_entry(sym, s, news):
+              e, t, k = s["price"], s["targets"], s.get("kinds", ["", "", ""])
+              pct = lambda x: (x / e - 1) * 100
+              tag = lambda i: f" — {k[i]}" if k[i] else ""
+              lines = [
+                  f"💰 الدخول: {fp(e)}",
+                  f"🥇 هدف 1: {fp(t[0])} (+{pct(t[0]):.0f}%){tag(0)}",
+                  f"🥈 هدف 2: {fp(t[1])} (+{pct(t[1]):.0f}%){tag(1)}",
+                  f"🥉 هدف 3: {fp(t[2])} (+{pct(t[2]):.0f}%){tag(2)}",
+                  f"🛑 الوقف: {fp(s['stop'])} (تحت التجميع)",
+                  "",
+                  (f"📰 خبر قبل {news[1]:.0f} دقيقة: {news[0][:150]}" if news and news[1] < 120 else
+                   f"📰 خبر قبل {news[1] / 60:.0f} ساعة: {news[0][:150]}" if news else "📰 بدون خبر"),
+                  f"🕒 {datetime.now(RIYADH).strftime('%H:%M')} بتوقيت الرياض",
+              ]
+              send(f"🚀 {sym} — بداية انفجار (15 دقيقة)", "\n".join(lines), click=chart(sym), priority=5)
+
+
+          # ═══════════════════════ التشغيل ═══════════════════════
+
+          def scan(yf, state):
+              now = datetime.now(timezone.utc)
+              try:
+                  broad_scan(yf, state)
+              except Exception as e:
+                  log(f"broad scan error: {e}")
+              tickers = sorted(set(universe(yf)) | set(state["hot"]))
+              if not tickers:
+                  log("no stocks to scan")
+                  return
+              data = yf.download(tickers, period="2d", interval="1m", group_by="ticker",
+                                 threads=True, progress=False, auto_adjust=False, prepost=True)
+              if data is None or data.empty:
+                  log("no data")
+                  return
+              day = now.astimezone(NY).strftime("%Y-%m-%d")
+              n_watch = n_entry = 0
+              for sym in tickers:
+                  try:
+                      df = data[sym]
+                      res = analyze(df, now)
+                  except Exception:
+                      continue
+                  if not res:
+                      continue
+                  kind, s = res
+                  st = state["cool"].setdefault(sym, {"day": day, "entries": 0, "entry_bar": 0, "watch_at": 0})
+                  if st.get("day") != day:
+                      st.update(day=day, entries=0, entry_bar=0, watch_at=0)
+                  if kind == "entry":
+                      if st["entries"] >= MAX_ENTRY_PER_DAY or st["entry_bar"] == s["bar"]:
+                          continue
+                      st.update(entries=st["entries"] + 1, entry_bar=s["bar"])
+                      s["targets"], s["kinds"] = history_targets(yf, sym, s["price"], s["stop"])
+                      alert_entry(sym, s, latest_news(yf, sym))
+                      n_entry += 1
+                  else:
+                      if time.time() - st["watch_at"] < WATCH_COOLDOWN_MIN * 60 or st["entry_bar"] == s["bar"]:
+                          continue
+                      st["watch_at"] = time.time()
+                      alert_watch(sym, s, latest_news(yf, sym))
+                      n_watch += 1
+              log(f"{len(tickers)} stocks — 🟡 {n_watch} | 🚀 {n_entry}")
+
+
+          def main():
+              import yfinance as yf
+              state = {"cool": {}, "hot": {}}
+              try:
+                  with open(STATE_FILE, encoding="utf-8") as f:
+                      raw = json.load(f)
+                  if raw.get("version") == 4:
+                      state = {"cool": raw.get("cool", {}), "hot": raw.get("hot", {})}
+              except Exception:
+                  pass
+
+              def save():
+                  with open(STATE_FILE, "w", encoding="utf-8") as f:
+                      json.dump(dict(state, version=4), f)
+
+              if "--test" in sys.argv:
+                  send("✅ رادار الانفجار", "متصل وشغال — السوق الأمريكي (فريم 15 دقيقة)", priority=3)
+              save()
+              end_at = time.time() + RUN_MINUTES * 60
+              while True:
+                  sess = session(datetime.now(timezone.utc))
+                  if not sess:
+                      log("market closed")
+                      break
+                  try:
+                      scan(yf, state)
+                  except Exception as e:
+                      log(f"error: {e}")
+                  save()
+                  if time.time() > end_at - 40:
+                      break
+                  time.sleep(max(5, SCAN_EVERY_SEC - (time.time() % SCAN_EVERY_SEC) + 2))
+              save()
+              log("run finished")
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python scanner.py
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: radar_state.json
+          key: radar-state-${{ github.run_id }}
