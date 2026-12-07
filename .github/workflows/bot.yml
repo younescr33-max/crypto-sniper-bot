@@ -37,24 +37,28 @@ jobs:
           import urllib.parse, urllib.request
           from datetime import datetime, timedelta, timezone
           from zoneinfo import ZoneInfo
+          import pandas as pd
           NTFY_TOPIC = os.getenv("NTFY_TOPIC", "YOUNES17")
-          MAX_START_PRICE = 10.0
-          MIN_PRICE = 0.5
-          BASE_BARS = 8
-          BASE_MAX_WIDTH = 25.0
-          MAX_RUN_BEFORE = 30.0
-          WATCH_VOL_MULT = 2.0
-          WATCH_NEAR_TOP = 3.0
-          ENTRY_MIN_CHANGE = 5.0
-          ENTRY_VOL_MULT = 2.0
-          ENTRY_MIN_DOLLARS = 50_000
-          STOP_BELOW_BASE = 1.0
-          HISTORY_PERIOD = "1y"
-          TARGET_MIN_GAP = 3.0
-          TARGET_MULTS = (1, 2, 3)
-          MAX_ENTRY_PER_DAY = 2
-          WATCH_COOLDOWN_MIN = 60
-          SCAN_EVERY_SEC = 30
+          # ===== شروط الإشارة (فريم دقيقة) =====
+          MIN_PRICE = 0.01
+          MAX_PRICE = 10.00
+          MAX_START_PRICE = MAX_PRICE
+          BASE_BARS = 20            # آخر 20 شمعة دقيقة = التجميع
+          MAX_RANGE = 3.0           # عرض التجميع 3% أو أقل
+          MAX_BODY_RATIO = 0.55     # شموع التجميع هادئة (جسم صغير)
+          QUIET_MULT = 1.15         # السيولة تجف في آخر التجميع
+          MIN_RVOL = 1.8            # سيولة شمعة الانطلاق
+          STRONG_BODY_MULT = 1.8    # جسم شمعة الانطلاق ≥ 1.8× متوسط الأجسام
+          STRONG_BODY_RATIO = 0.55  # الجسم أكبر من نص الشمعة
+          BREAK_OPEN_MAX = 1.005    # الشمعة تفتح عند القمة أو تحتها
+          NOT_LATE = 4.0            # ما طلع أكثر من 4% خلال التجميع
+          MIN_ELAPSED_SEC = 10
+          ATR_STOP = 0.25           # الوقف تحت الدعم بربع ATR
+          MAX_RISK = 10.0           # الوقف ما يبعد أكثر من 10%
+          CONFIRM_OPEN_MIN = 0.998  # الشمعة الثانية تفتح فوق الاختراق
+          SESSION_START, SESSION_END = 9 * 60 + 30, 16 * 60
+          # ===== قائمة الأسهم =====
+          SCAN_EVERY_SEC = 15
           RUN_MINUTES = 50
           BROAD_EVERY_SEC = 60
           BROAD_MAX_STOCKS = 2500
@@ -66,11 +70,6 @@ jobs:
           FAST_EVERY_SEC = 60
           FAST_MIN_CHANGE = 8.0
           UNI_EVERY_SEC = 120
-          BASE_JUMP_MIN = 2.0
-          BASE_MAX_DRIFT = 4.0
-          SUPPORT_ZONE = 0.33
-          SUPPORT_VOL_MULT = 3.0
-          CLOSE_NEAR_HIGH = 0.6
           SCREENS = ["day_gainers", "small_cap_gainers", "most_actives", "aggressive_small_caps"]
           BASE_LIST = ["STAK", "RETO", "WQEY", "QUCY", "VEEA"]
           STATE_FILE = "radar_state.json"
@@ -93,7 +92,7 @@ jobs:
           def fp(p):
               return f"{p:,.2f}" if p >= 1 else f"{p:.4f}"
           def chart(sym):
-              return f"https://www.tradingview.com/chart/?symbol={sym}&interval=15"
+              return f"https://www.tradingview.com/chart/?symbol={sym}&interval=1"
           def session(now):
               et = now.astimezone(NY)
               if et.weekday() >= 5:
@@ -245,205 +244,173 @@ jobs:
               except Exception as e:
                   log(f"news {sym} failed: {e}")
               return None
-          def history_targets(yf, sym, entry, stop):
-              levels = []
-              try:
-                  d = yf.Ticker(sym).history(period=HISTORY_PERIOD, interval="1d", auto_adjust=False)
-                  highs = d["High"].dropna().values
-                  n = len(highs)
-                  for i in range(n):
-                      lo, hi = max(0, i - 3), min(n, i + 4)
-                      if highs[i] == highs[lo:hi].max() and highs[i] > entry * (1 + TARGET_MIN_GAP / 100):
-                          levels.append(float(highs[i]))
-              except Exception as e:
-                  log(f"history {sym} failed: {e}")
-              picked = []
-              for lv in sorted(set(levels)):
-                  base = picked[-1] if picked else entry
-                  if lv >= base * (1 + TARGET_MIN_GAP / 100):
-                      picked.append(lv)
-                  if len(picked) == 3:
-                      break
-              kinds = ["قمة سابقة"] * len(picked)
-              risk = entry - stop
-              for m in TARGET_MULTS:
-                  if len(picked) >= 3:
-                      break
-                  cand = entry + risk * m
-                  if not picked or cand > picked[-1] * (1 + TARGET_MIN_GAP / 100):
-                      picked.append(cand)
-                      kinds.append("حسب الوقف")
-              while len(picked) < 3:
-                  picked.append(picked[-1] * 1.1)
-                  kinds.append("حسب الوقف")
-              return picked[:3], kinds[:3]
-          def to_15m(df1):
-              return df1.resample("15min", label="left", closed="left").agg(
-                  {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
           def analyze(df1, now):
-              df1 = df1.dropna()
-              if len(df1) < 30 or now - df1.index[-1].to_pydatetime() > timedelta(minutes=5):
+              df = df1.dropna()
+              if len(df) < 30:
                   return None
-              bars = to_15m(df1)
-              if len(bars) < BASE_BARS + 2:
+              ny = df.index.tz_convert(NY)
+              mins = ny.hour * 60 + ny.minute
+              today = now.astimezone(NY).date()
+              df = df[(ny.date == today) & (mins >= SESSION_START) & (mins < SESSION_END)]
+              if len(df) < BASE_BARS + 1:
                   return None
-              live = bars.iloc[-1]                 # الشمعة المفتوحة الحين
-              base = bars.iloc[-1 - BASE_BARS:-1]  # شموع التجميع اللي قبلها
-              b_hi, b_lo = float(base["High"].max()), float(base["Low"].min())
-              if b_lo <= 0:
+              cur_min = now.replace(second=0, microsecond=0)
+              last_t = df.index[-1].to_pydatetime()
+              if cur_min - last_t > timedelta(minutes=2):
                   return None
-              width = (b_hi - b_lo) / b_lo * 100
-              if width > BASE_MAX_WIDTH or b_hi > MAX_START_PRICE:
+              live = df.iloc[-1]
+              base = df.iloc[-1 - BASE_BARS:-1]
+              elapsed = 60.0 if last_t < cur_min else (now - last_t).total_seconds()
+              if elapsed < MIN_ELAPSED_SEC:
                   return None
-              for k in range(1, BASE_BARS):
-                  if float(base["Low"].iloc[k:].min()) > float(base["High"].iloc[:k].max()) * (1 + BASE_JUMP_MIN / 100):
-                      return None
+              o, h, l, price, v = (float(live[k]) for k in ("Open", "High", "Low", "Close", "Volume"))
+              if not MIN_PRICE <= price < MAX_PRICE or o <= 0:
+                  return None
+              res, sup = float(base["High"].max()), float(base["Low"].min())
+              mean_c = float(base["Close"].mean())
+              if mean_c <= 0:
+                  return None
+              range_pct = (res - sup) / mean_c * 100
+              bodies = (base["Close"] - base["Open"]).abs()
+              avg_body = float(bodies.mean())
+              avg_range = float((base["High"] - base["Low"]).mean())
+              if avg_body <= 0 or avg_range <= 0:
+                  return None
+              tight = range_pct <= MAX_RANGE and avg_body / avg_range <= MAX_BODY_RATIO
               half = BASE_BARS // 2
-              m1, m2 = float(base["Close"].iloc[:half].mean()), float(base["Close"].iloc[half:].mean())
-              if m1 <= 0 or abs(m2 / m1 - 1) * 100 > BASE_MAX_DRIFT:
+              old_v, recent_v = float(base["Volume"].iloc[:half].mean()), float(base["Volume"].iloc[half:].mean())
+              quiet = old_v > 0 and recent_v <= old_v * QUIET_MULT
+              avg_v = float(base["Volume"].mean())
+              rvol = (v * 60 / elapsed) / avg_v if avg_v > 0 else 0
+              body = price - o
+              strong = body > 0 and body >= avg_body * STRONG_BODY_MULT and body / max(h - l, 1e-6) >= STRONG_BODY_RATIO
+              breakout = price > res and o <= res * BREAK_OPEN_MAX
+              not_late = (float(base["Close"].iloc[-1]) / float(base["Close"].iloc[0]) - 1) * 100 <= NOT_LATE
+              typ = (df["High"] + df["Low"] + df["Close"]) / 3
+              vwap = float((typ * df["Volume"]).sum() / max(float(df["Volume"].sum()), 1))
+              if not (tight and quiet and strong and breakout and rvol >= MIN_RVOL and not_late and price > vwap):
                   return None
-              low_2d = float(df1["Low"][df1.index >= df1.index[-1] - timedelta(days=2)].min())
-              if (b_lo / low_2d - 1) * 100 > MAX_RUN_BEFORE:
+              pc = base["Close"].shift()
+              tr = pd.concat([base["High"] - base["Low"], (base["High"] - pc).abs(), (base["Low"] - pc).abs()], axis=1).max(axis=1)
+              atr = float(tr.mean())
+              stop = sup - atr * ATR_STOP
+              risk = price - stop
+              if risk <= 0 or risk / price * 100 > MAX_RISK:
                   return None
-              b_vol = float(base["Volume"].mean())
-              if b_vol <= 0:
+              return {"price": price, "res": res, "sup": sup, "stop": stop, "t1": price + risk, "t2": price + risk * 2,
+                      "rvol": rvol, "vwap": vwap, "bar": int(df.index[-1].timestamp())}
+          def confirm(df1, now, item):
+              df = df1.dropna()
+              if df.empty:
                   return None
-              o, h, l, c, v = (float(live[k]) for k in ("Open", "High", "Low", "Close", "Volume"))
-              if c < MIN_PRICE or o <= 0 or c <= o:
+              last_t = df.index[-1].to_pydatetime()
+              if now.replace(second=0, microsecond=0) - last_t > timedelta(minutes=2):
                   return None
-              change = (c - o) / o * 100
-              vol_mult = v / b_vol
-              n_base = BASE_BARS
-              for j in range(len(bars) - 2 - BASE_BARS, -1, -1):
-                  if float(bars["High"].iloc[j]) > b_hi * 1.02 or float(bars["Low"].iloc[j]) < b_lo * 0.98:
-                      break
-                  n_base += 1
-              start = bars.index[-1 - n_base].tz_convert(NY).date()
-              info = {"price": c, "open": o, "change": change, "vol_mult": vol_mult, "base_hi": b_hi,
-                      "hours": n_base * 15 / 60, "days": (bars.index[-1].tz_convert(NY).date() - start).days,
-                      "base_lo": b_lo, "width": width, "bar": int(bars.index[-1].timestamp())}
-              elapsed = (df1.index[-1] - bars.index[-1]).total_seconds() / 60 + 1
-              pace = v / (b_vol * min(elapsed, 15) / 15)
-              info["vol_mult"] = pace
-              if h > l and (c - l) / (h - l) < CLOSE_NEAR_HIGH:
+              if int(df.index[-1].timestamp()) <= item["bar"]:
                   return None
-              if c > b_hi and pace >= ENTRY_VOL_MULT and v * c >= ENTRY_MIN_DOLLARS:
-                  stop = b_lo * (1 - STOP_BELOW_BASE / 100)
-                  info.update(stop=stop, src="res")
-                  return "entry", info
-              if (o <= b_lo + (b_hi - b_lo) * SUPPORT_ZONE and elapsed >= 2
-                      and pace >= SUPPORT_VOL_MULT and v * c >= ENTRY_MIN_DOLLARS):
-                  stop = b_lo * (1 - STOP_BELOW_BASE / 100)
-                  info.update(stop=stop, src="sup")
-                  return "entry", info
-              if elapsed >= 2 and pace >= WATCH_VOL_MULT and c >= b_hi * (1 - WATCH_NEAR_TOP / 100):
-                  return "watch", info
+              live = df.iloc[-1]
+              o, price = float(live["Open"]), float(live["Close"])
+              if price > item["res"] and o >= item["res"] * CONFIRM_OPEN_MIN and price > o:
+                  return price
               return None
-          def base_text(s):
-              h, d = s.get("hours", 2), s.get("days", 0)
-              if d >= 3:
-                  return f"📦 تجميع عرضي من {d} أيام"
-              if d == 2:
-                  return "📦 تجميع عرضي من يومين"
-              if d == 1:
-                  return "📦 تجميع عرضي من أمس"
-              return f"📦 تجميع عرضي {h:.0f} ساعات" if h >= 2.5 else "📦 تجميع عرضي ساعتين"
-          def alert_watch(sym, s, news):
+          def news_line(news):
+              if not news:
+                  return "📰 لا يوجد خبر حديث"
+              age = f"قبل {news[1]:.0f} دقيقة" if news[1] < 120 else f"قبل {news[1] / 60:.0f} ساعة"
+              return f"📰 خبر {age}: {news[0][:150]}"
+          def alert_first(sym, s, news):
               lines = [
-                  base_text(s),
-                  f"🧱 الدعم: {fp(s['base_lo'])} | المقاومة: {fp(s['base_hi'])}",
-                  f"🟢 شمعة خضراء بحجم {s['vol_mult']:.1f}× المعتاد قرب المقاومة",
-                  f"💰 السعر: {fp(s['price'])}",
-                  f"📰 خبر: {news[0][:150]}" if news else "📰 بدون خبر",
+                  f"💰 السعر الحالي: {fp(s['price'])}",
+                  f"🧱 قمة التجميع: {fp(s['res'])} | قاعه: {fp(s['sup'])}",
+                  f"📊 السيولة: {s['rvol']:.1f}x",
                   "",
-                  "👀 مو دخول — افتح الشارت وكن جاهز",
+                  "🎯 الأهداف:",
+                  f"🥇 الهدف الأول: {fp(s['t1'])} (+{(s['t1'] / s['price'] - 1) * 100:.0f}%)",
+                  f"🥈 الهدف الثاني: {fp(s['t2'])} (+{(s['t2'] / s['price'] - 1) * 100:.0f}%)",
+                  f"🛑 وقف الخسارة: {fp(s['stop'])}",
+                  "",
+                  news_line(news),
+                  "",
+                  "👀 راقب الشمعة التالية للتأكيد",
               ]
-              send(f"🟡 انتبه — {sym}", "\n".join(lines), click=chart(sym), priority=3, tags=["eyes"])
-          def alert_entry(sym, s, news):
-              e, t, k = s["price"], s["targets"], s.get("kinds", ["", "", ""])
-              pct = lambda x: (x / e - 1) * 100
-              tag = lambda i: f" — {k[i]}" if k[i] else ""
+              send(f"⚠️ انتبه سهم تحرك — {sym}", "\n".join(lines), click=chart(sym), priority=4, tags=["warning"])
+          def alert_confirm(sym, item, price):
               lines = [
-                  base_text(s),
-                  f"🧱 الدعم: {fp(s['base_lo'])} | المقاومة: {fp(s['base_hi'])}",
-                  f"💰 الدخول: {fp(e)}",
-                  f"🥇 هدف 1: {fp(t[0])} (+{pct(t[0]):.0f}%){tag(0)}",
-                  f"🥈 هدف 2: {fp(t[1])} (+{pct(t[1]):.0f}%){tag(1)}",
-                  f"🥉 هدف 3: {fp(t[2])} (+{pct(t[2]):.0f}%){tag(2)}",
-                  f"🛑 الوقف: {fp(s['stop'])} (تحت التجميع)",
+                  f"💰 السعر الحالي: {fp(price)}",
+                  f"🧱 مستوى الاختراق: {fp(item['res'])}",
                   "",
-                  (f"📰 خبر قبل {news[1]:.0f} دقيقة: {news[0][:150]}" if news and news[1] < 120 else
-                   f"📰 خبر قبل {news[1] / 60:.0f} ساعة: {news[0][:150]}" if news else "📰 بدون خبر"),
+                  "🔥 الشمعة الثانية تحافظ على الاختراق",
+                  "",
+                  f"🥇 الهدف الأول: {fp(item['t1'])}",
+                  f"🥈 الهدف الثاني: {fp(item['t2'])}",
+                  f"🛑 وقف الخسارة: {fp(item['stop'])}",
                   f"🕒 {datetime.now(RIYADH).strftime('%H:%M')} بتوقيت الرياض",
               ]
-              where = "اختراق المقاومة" if s.get("src") == "res" else "انطلاق من الدعم"
-              send(f"🚀 {sym} — {where} (15 دقيقة)", "\n".join(lines), click=chart(sym), priority=5)
+              send(f"🎯 {sym} — شمعة ثانية، احتمال دخول", "\n".join(lines), click=chart(sym), priority=5, tags=["dart"])
           def scan(yf, state):
               now = datetime.now(timezone.utc)
-              try:
-                  fast_screen(yf, state)
-              except Exception as e:
-                  log(f"fast screen error: {e}")
-              try:
-                  broad_scan(yf, state)
-              except Exception as e:
-                  log(f"broad scan error: {e}")
-              tickers = sorted(set(universe(yf)) | set(state["hot"]))
+              et = now.astimezone(NY)
+              if not SESSION_START <= et.hour * 60 + et.minute < SESSION_END:
+                  log("خارج وقت السوق الرسمي — ما فيه إشارات")
+                  return
+              day = et.strftime("%Y-%m-%d")
+              if state.get("day") != day:
+                  state.update(day=day, alerted={}, pending={})
+              for name, fn in (("fast screen", fast_screen), ("broad scan", broad_scan)):
+                  try:
+                      fn(yf, state)
+                  except Exception as e:
+                      log(f"{name} error: {e}")
+              tickers = sorted(set(universe(yf)) | set(state["hot"]) | set(state["pending"]))
               if not tickers:
                   log("no stocks to scan")
                   return
-              data = yf.download(tickers, period="5d", interval="1m", group_by="ticker",
+              data = yf.download(tickers, period="1d", interval="1m", group_by="ticker",
                                  threads=True, progress=False, auto_adjust=False, prepost=True)
               if data is None or data.empty:
                   log("no data")
                   return
-              day = now.astimezone(NY).strftime("%Y-%m-%d")
-              n_watch = n_entry = 0
+              n1 = n2 = 0
               for sym in tickers:
                   try:
-                      df = data[sym]
-                      res = analyze(df, now)
+                      df = data[sym] if len(tickers) > 1 else data
                   except Exception:
                       continue
-                  if not res:
-                      continue
-                  kind, s = res
-                  st = state["cool"].setdefault(sym, {"day": day, "entries": 0, "entry_bar": 0, "watch_at": 0})
-                  if st.get("day") != day:
-                      st.update(day=day, entries=0, entry_bar=0, watch_at=0)
-                  if kind == "entry":
-                      if st["entries"] >= MAX_ENTRY_PER_DAY or st["entry_bar"] == s["bar"]:
+                  try:
+                      item = state["pending"].get(sym)
+                      if item and not item.get("done"):
+                          p = confirm(df, now, item)
+                          if p:
+                              item["done"] = True
+                              alert_confirm(sym, item, p)
+                              n2 += 1
+                      if sym in state["alerted"]:
                           continue
-                      st.update(entries=st["entries"] + 1, entry_bar=s["bar"])
-                      if s.get("src") == "sup" and s["base_hi"] > s["price"] * (1 + TARGET_MIN_GAP / 100):
-                          t, k = history_targets(yf, sym, s["base_hi"], s["stop"])
-                          s["targets"], s["kinds"] = [s["base_hi"]] + t[:2], ["المقاومة"] + k[:2]
-                      else:
-                          s["targets"], s["kinds"] = history_targets(yf, sym, s["price"], s["stop"])
-                      alert_entry(sym, s, latest_news(yf, sym))
-                      n_entry += 1
-                  else:
-                      if time.time() - st["watch_at"] < WATCH_COOLDOWN_MIN * 60 or st["entry_bar"] == s["bar"]:
+                      s = analyze(df, now)
+                      if not s:
                           continue
-                      st["watch_at"] = time.time()
-                      alert_watch(sym, s, latest_news(yf, sym))
-                      n_watch += 1
-              log(f"{len(tickers)} stocks — 🟡 {n_watch} | 🚀 {n_entry}")
+                      state["alerted"][sym] = time.time()
+                      state["pending"][sym] = s
+                      alert_first(sym, s, latest_news(yf, sym))
+                      n1 += 1
+                  except Exception as e:
+                      log(f"{sym}: {e}")
+              log(f"{len(tickers)} stocks — ⚠️ {n1} | 🎯 {n2}")
           def main():
               import yfinance as yf
-              state = {"cool": {}, "hot": {}}
+              state = {"hot": {}, "alerted": {}, "pending": {}}
               try:
                   with open(STATE_FILE, encoding="utf-8") as f:
                       raw = json.load(f)
-                  if raw.get("version") == 4:
-                      state = {"cool": raw.get("cool", {}), "hot": raw.get("hot", {})}
+                  if raw.get("version") == 5:
+                      state.update({k: raw[k] for k in ("hot", "alerted", "pending", "day") if k in raw})
               except Exception:
                   pass
               def save():
                   with open(STATE_FILE, "w", encoding="utf-8") as f:
-                      json.dump(dict(state, version=4), f)
+                      json.dump(dict(state, version=5), f)
               if "--test" in sys.argv:
-                  send("✅ رادار الانفجار", "متصل وشغال — السوق الأمريكي (فريم 15 دقيقة)", priority=3)
+                  send("✅ رادار الانفجار", "متصل وشغال — السوق الأمريكي (فريم دقيقة)", priority=3)
               save()
               end_at = time.time() + RUN_MINUTES * 60
               while True:
