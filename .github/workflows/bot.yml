@@ -47,7 +47,7 @@ jobs:
           WATCH_NEAR_TOP = 3.0
           ENTRY_MIN_CHANGE = 5.0
           ENTRY_VOL_MULT = 2.0
-          ENTRY_MIN_DOLLARS = 100_000
+          ENTRY_MIN_DOLLARS = 50_000
           STOP_BELOW_BASE = 1.0
           HISTORY_PERIOD = "1y"
           TARGET_MIN_GAP = 3.0
@@ -70,6 +70,7 @@ jobs:
           BASE_MAX_DRIFT = 4.0
           SUPPORT_ZONE = 0.33
           SUPPORT_VOL_MULT = 3.0
+          CLOSE_NEAR_HIGH = 0.6
           SCREENS = ["day_gainers", "small_cap_gainers", "most_actives", "aggressive_small_caps"]
           BASE_LIST = ["STAK", "RETO", "WQEY", "QUCY", "VEEA"]
           STATE_FILE = "radar_state.json"
@@ -301,7 +302,7 @@ jobs:
               m1, m2 = float(base["Close"].iloc[:half].mean()), float(base["Close"].iloc[half:].mean())
               if m1 <= 0 or abs(m2 / m1 - 1) * 100 > BASE_MAX_DRIFT:
                   return None
-              low_2d = float(df1["Low"].min())
+              low_2d = float(df1["Low"][df1.index >= df1.index[-1] - timedelta(days=2)].min())
               if (b_lo / low_2d - 1) * 100 > MAX_RUN_BEFORE:
                   return None
               b_vol = float(base["Volume"].mean())
@@ -312,28 +313,44 @@ jobs:
                   return None
               change = (c - o) / o * 100
               vol_mult = v / b_vol
+              n_base = BASE_BARS
+              for j in range(len(bars) - 2 - BASE_BARS, -1, -1):
+                  if float(bars["High"].iloc[j]) > b_hi * 1.02 or float(bars["Low"].iloc[j]) < b_lo * 0.98:
+                      break
+                  n_base += 1
+              start = bars.index[-1 - n_base].tz_convert(NY).date()
               info = {"price": c, "open": o, "change": change, "vol_mult": vol_mult, "base_hi": b_hi,
+                      "hours": n_base * 15 / 60, "days": (bars.index[-1].tz_convert(NY).date() - start).days,
                       "base_lo": b_lo, "width": width, "bar": int(bars.index[-1].timestamp())}
-              if c > b_hi and change >= ENTRY_MIN_CHANGE and vol_mult >= ENTRY_VOL_MULT and v * c >= ENTRY_MIN_DOLLARS:
+              elapsed = (df1.index[-1] - bars.index[-1]).total_seconds() / 60 + 1
+              pace = v / (b_vol * min(elapsed, 15) / 15)
+              info["vol_mult"] = pace
+              if h > l and (c - l) / (h - l) < CLOSE_NEAR_HIGH:
+                  return None
+              if c > b_hi and pace >= ENTRY_VOL_MULT and v * c >= ENTRY_MIN_DOLLARS:
                   stop = b_lo * (1 - STOP_BELOW_BASE / 100)
-                  risk = c - stop
-                  info.update(stop=stop, targets=[c + risk * m for m in TARGET_MULTS], src="res")
+                  info.update(stop=stop, src="res")
                   return "entry", info
-              if (o <= b_lo + (b_hi - b_lo) * SUPPORT_ZONE and change >= ENTRY_MIN_CHANGE
-                      and vol_mult >= SUPPORT_VOL_MULT and v * c >= ENTRY_MIN_DOLLARS):
+              if (o <= b_lo + (b_hi - b_lo) * SUPPORT_ZONE and elapsed >= 2
+                      and pace >= SUPPORT_VOL_MULT and v * c >= ENTRY_MIN_DOLLARS):
                   stop = b_lo * (1 - STOP_BELOW_BASE / 100)
                   info.update(stop=stop, src="sup")
                   return "entry", info
-              elapsed = (df1.index[-1] - bars.index[-1]).total_seconds() / 60 + 1
-              pace = v / (b_vol * min(elapsed, 15) / 15)
-              if (elapsed >= 2 and pace >= WATCH_VOL_MULT and c >= b_hi * (1 - WATCH_NEAR_TOP / 100)
-                      and change < ENTRY_MIN_CHANGE):
-                  info["vol_mult"] = pace
+              if elapsed >= 2 and pace >= WATCH_VOL_MULT and c >= b_hi * (1 - WATCH_NEAR_TOP / 100):
                   return "watch", info
               return None
+          def base_text(s):
+              h, d = s.get("hours", 2), s.get("days", 0)
+              if d >= 3:
+                  return f"📦 تجميع عرضي من {d} أيام"
+              if d == 2:
+                  return "📦 تجميع عرضي من يومين"
+              if d == 1:
+                  return "📦 تجميع عرضي من أمس"
+              return f"📦 تجميع عرضي {h:.0f} ساعات" if h >= 2.5 else "📦 تجميع عرضي ساعتين"
           def alert_watch(sym, s, news):
               lines = [
-                  f"📦 تجميع عرضي ساعتين",
+                  base_text(s),
                   f"🧱 الدعم: {fp(s['base_lo'])} | المقاومة: {fp(s['base_hi'])}",
                   f"🟢 شمعة خضراء بحجم {s['vol_mult']:.1f}× المعتاد قرب المقاومة",
                   f"💰 السعر: {fp(s['price'])}",
@@ -347,6 +364,7 @@ jobs:
               pct = lambda x: (x / e - 1) * 100
               tag = lambda i: f" — {k[i]}" if k[i] else ""
               lines = [
+                  base_text(s),
                   f"🧱 الدعم: {fp(s['base_lo'])} | المقاومة: {fp(s['base_hi'])}",
                   f"💰 الدخول: {fp(e)}",
                   f"🥇 هدف 1: {fp(t[0])} (+{pct(t[0]):.0f}%){tag(0)}",
@@ -374,7 +392,7 @@ jobs:
               if not tickers:
                   log("no stocks to scan")
                   return
-              data = yf.download(tickers, period="2d", interval="1m", group_by="ticker",
+              data = yf.download(tickers, period="5d", interval="1m", group_by="ticker",
                                  threads=True, progress=False, auto_adjust=False, prepost=True)
               if data is None or data.empty:
                   log("no data")
