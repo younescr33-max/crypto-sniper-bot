@@ -56,7 +56,7 @@ jobs:
           ATR_STOP = 0.25           # الوقف تحت الدعم بربع ATR
           MAX_RISK = 10.0           # الوقف ما يبعد أكثر من 10%
           CONFIRM_OPEN_MIN = 0.998  # الشمعة الثانية تفتح فوق الاختراق
-          SESSION_START, SESSION_END = 9 * 60 + 30, 16 * 60
+          SESSION_START, SESSION_END = 4 * 60, 20 * 60   # بري ماركت + السوق + بعد الإغلاق
           # ===== قائمة الأسهم =====
           SCAN_EVERY_SEC = 15
           RUN_MINUTES = 50
@@ -91,8 +91,16 @@ jobs:
                   log(f"ntfy error: {e}")
           def fp(p):
               return f"{p:,.2f}" if p >= 1 else f"{p:.4f}"
+          EXCH = {"NMS": "NASDAQ", "NGM": "NASDAQ", "NCM": "NASDAQ", "NAS": "NASDAQ", "NYQ": "NYSE",
+                  "ASE": "AMEX", "PCX": "AMEX", "BTS": "CBOE", "OQB": "OTC", "PNK": "OTC"}
+          _exch = {}
+          def remember(q):
+              ex = EXCH.get(q.get("exchange", ""))
+              if ex and q.get("symbol"):
+                  _exch[q["symbol"]] = ex
           def chart(sym):
-              return f"https://www.tradingview.com/chart/?symbol={sym}&interval=1"
+              full = f"{_exch[sym]}:{sym}" if sym in _exch else sym
+              return f"https://www.tradingview.com/chart/?symbol={urllib.parse.quote(full)}&interval=1"
           def session(now):
               et = now.astimezone(NY)
               if et.weekday() >= 5:
@@ -113,6 +121,7 @@ jobs:
               for scr in SCREENS:
                   try:
                       for q in yf.screen(scr, count=100).get("quotes", []):
+                          remember(q)
                           sym = q.get("symbol", "")
                           price = q.get("regularMarketPrice") or 0
                           mcap = q.get("marketCap") or 0
@@ -137,6 +146,8 @@ jobs:
                       for offset in range(0, BROAD_MAX_STOCKS, 250):
                           res = yf.screen(q, offset=offset, size=250, sortField="avgdailyvol3m", sortAsc=False)
                           quotes = res.get("quotes", [])
+                          for x in quotes:
+                              remember(x)
                           syms += [x["symbol"] for x in quotes if x.get("symbol", "").isalpha()
                                    and (x.get("marketCap") or 0) <= MAX_MCAP]
                           if len(quotes) < 250:
@@ -165,6 +176,7 @@ jobs:
                   return
               added = 0
               for x in quotes:
+                  remember(x)
                   sym = x.get("symbol", "")
                   if sym.isalpha() and (x.get("marketCap") or 0) <= MAX_MCAP:
                       added += sym not in state["hot"]
@@ -318,6 +330,13 @@ jobs:
                   return "📰 لا يوجد خبر حديث"
               age = f"قبل {news[1]:.0f} دقيقة" if news[1] < 120 else f"قبل {news[1] / 60:.0f} ساعة"
               return f"📰 خبر {age}: {news[0][:150]}"
+          def find_exchange(yf, sym):
+              if sym in _exch:
+                  return
+              try:
+                  remember({"symbol": sym, "exchange": yf.Ticker(sym).fast_info.get("exchange", "")})
+              except Exception:
+                  pass
           def alert_first(sym, s, news):
               lines = [
                   f"💰 السعر الحالي: {fp(s['price'])}",
@@ -351,7 +370,7 @@ jobs:
               now = datetime.now(timezone.utc)
               et = now.astimezone(NY)
               if not SESSION_START <= et.hour * 60 + et.minute < SESSION_END:
-                  log("خارج وقت السوق الرسمي — ما فيه إشارات")
+                  log("السوق مقفل")
                   return
               day = et.strftime("%Y-%m-%d")
               if state.get("day") != day:
@@ -382,6 +401,7 @@ jobs:
                           p = confirm(df, now, item)
                           if p:
                               item["done"] = True
+                              find_exchange(yf, sym)
                               alert_confirm(sym, item, p)
                               n2 += 1
                       if sym in state["alerted"]:
@@ -391,6 +411,7 @@ jobs:
                           continue
                       state["alerted"][sym] = time.time()
                       state["pending"][sym] = s
+                      find_exchange(yf, sym)
                       alert_first(sym, s, latest_news(yf, sym))
                       n1 += 1
                   except Exception as e:
